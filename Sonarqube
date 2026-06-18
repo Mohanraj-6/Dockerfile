@@ -1,0 +1,73 @@
+FROM docker-ifx-tti-tef-registry.vih.infineon.com/jenkins/smartest_8.7.0.0:0.1.0
+
+USER root
+
+# Set Java 11 as default (SonarScanner requires Java 11+)
+ENV JAVA_HOME=/usr/lib/jvm/java-11-openjdk-11.0.10.0.9-0.el7_9.x86_64
+ENV PATH=$PATH:$JAVA_HOME/bin
+
+# Create directories
+RUN mkdir -p /opt/sonar-scanner /opt/certs
+
+# Build args for credentials
+ARG ARTIFACTORY_USER
+ARG ARTIFACTORY_PASSWORD
+
+# Download SonarScanner from Artifactory
+RUN if [ -n "$ARTIFACTORY_USER" ] && [ -n "$ARTIFACTORY_PASSWORD" ]; then \
+    echo "Downloading SonarScanner from Artifactory..." && \
+    cd /tmp && \
+    curl -k -u $ARTIFACTORY_USER:$ARTIFACTORY_PASSWORD \
+         -o sonar-scanner.zip \
+         https://artifactory.intra.infineon.com/artifactory/gen-itdsard-tools-local/SonarQube/ClientUtilities/SonarScanner-latest/sonar-scanner-cli-latest-linux.zip && \
+    echo "Download completed, extracting..." && \
+    unzip -tq sonar-scanner.zip && \
+    unzip -qo sonar-scanner.zip && \
+    mv sonar-scanner-*/* /opt/sonar-scanner/ && \
+    chmod +x /opt/sonar-scanner/bin/sonar-scanner && \
+    rm -rf /tmp/sonar-scanner* && \
+    echo "SonarScanner installation completed"; \
+    else \
+    echo "No Artifactory credentials provided - SonarScanner not installed"; \
+    fi
+
+# Setup TrustStore for SonarQube
+RUN echo "Setting up TrustStore for SonarQube..." && \
+    timeout 30 openssl s_client -connect sonarqube-mc-pte.eu-at-3.icp.infineon.com:443 -servername sonarqube-mc-pte.eu-at-3.icp.infineon.com < /dev/null 2>/dev/null | \
+    sed -ne '/-BEGIN CERTIFICATE-/,/-END CERTIFICATE-/p' > /opt/certs/sonarqube-cert.pem && \
+    if [ -s /opt/certs/sonarqube-cert.pem ]; then \
+        keytool -importcert -trustcacerts -file /opt/certs/sonarqube-cert.pem -alias sonarqube-cert \
+            -keystore /opt/certs/sonar-truststore.jks -storepass changeit -noprompt && \
+        echo "TrustStore created successfully"; \
+    else \
+        echo "Could not retrieve certificate, creating default truststore" && \
+        keytool -genkeypair -alias dummy -keyalg RSA -keysize 2048 -validity 365 \
+            -keystore /opt/certs/sonar-truststore.jks -storepass changeit -keypass changeit \
+            -dname "CN=dummy, OU=dummy, O=dummy, L=dummy, ST=dummy, C=US" && \
+        keytool -delete -alias dummy -keystore /opt/certs/sonar-truststore.jks -storepass changeit; \
+    fi
+
+# Add SonarQube Scanner to PATH and set environment variables
+ENV PATH=$PATH:/opt/sonar-scanner/bin
+ENV SONAR_TRUSTSTORE_PATH=/opt/certs/sonar-truststore.jks
+ENV SONAR_SCANNER_OPTS="-Djavax.net.ssl.trustStore=/opt/certs/sonar-truststore.jks -Djavax.net.ssl.trustStorePassword=changeit"
+
+# Set permissions for all users
+RUN chmod -R 755 /opt/sonar-scanner /opt/certs && \
+    chown -R root:root /opt/sonar-scanner /opt/certs
+
+# Test installation with Java 11
+RUN $JAVA_HOME/bin/java -version && \
+    if [ -f /opt/sonar-scanner/bin/sonar-scanner ]; then \
+        echo "SonarScanner installed successfully"; \
+    else \
+        echo "SonarScanner not installed"; \
+    fi
+
+# Verify installation
+RUN echo "=== Installation Summary ===" && \
+    echo "Java Version:" && $JAVA_HOME/bin/java -version && \
+    echo "SonarScanner:" && \
+    ([ -f /opt/sonar-scanner/bin/sonar-scanner ] && echo "Installed" || echo "Not installed") && \
+    echo "TrustStore:" && \
+    ([ -f /opt/certs/sonar-truststore.jks ] && echo "Created" || echo "Not created")
